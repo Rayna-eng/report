@@ -1,0 +1,296 @@
+name: Release Report
+
+on:
+  schedule:
+    - cron: "10 0 * * 1-5" # 09:10 JST on weekdays
+  workflow_dispatch:
+
+jobs:
+  release-report:
+    runs-on: self-hosted
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+        with:
+          token: ${{ secrets.PAT_TOKEN }}
+          persist-credentials: true
+
+      - name: Install uv
+        run: |
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+
+      - name: Ensure reports directory exists
+        run: mkdir -p release
+
+      - name: Generate Release Report
+        id: generate-report
+        uses: anthropics/claude-code-action@v1
+        with:
+          anthropic_api_key: "dummy-ignore-is-okay"
+          claude_args: |
+            --model ${{ env.CLAUDE_CODE_MODEL }}
+            --mcp-config '${{ env.MCP_CONFIG }}'
+            --allowedTools "${{ env.MCP_ALLOWED_TOOLS }}"
+          prompt: |
+            ${{ env.RELEASE_REPORT_PROMPT }}
+        env:
+          CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: 1
+          ANTHROPIC_BASE_URL: ${{ secrets.CLAUDE_CODE_RAKUTEN_GW_API_BASE_URL }}
+          ANTHROPIC_AUTH_TOKEN: ${{ secrets.CLAUDE_CODE_RAKUTEN_GW_API_KEY }}
+          CLAUDE_CODE_MODEL: ${{ vars.CLAUDE_CODE_MODEL }}
+          MCP_ALLOWED_TOOLS: "Bash,Write,mcp__mcp-atlassian__jira_search,mcp__mcp-atlassian__jira_get_issue,mcp__mcp-atlassian__jira_get_agile_boards,mcp__mcp-atlassian__jira_get_sprints_from_board,mcp__mcp-atlassian__jira_get_sprint_issues,mcp__mcp-atlassian__jira_get_project_versions"
+          MCP_CONFIG: '{"mcpServers":{"mcp-atlassian":{"command":"/home/github-runner/.local/bin/uvx","args":["--with","pydantic<2.12.0","mcp-atlassian","--enabled-tools","jira_search,jira_get_issue,jira_get_agile_boards,jira_get_sprints_from_board,jira_get_sprint_issues,jira_get_project_versions"],"env":{"JIRA_URL":"https://jira.rakuten-it.com/jira","JIRA_USERNAME":"${{ secrets.JIRA_USERNAME }}","JIRA_PERSONAL_TOKEN":"${{ secrets.JIRA_PERSONAL_TOKEN }}"}}}}'
+          RELEASE_REPORT_PROMPT: |
+            Generate release reports for upcoming release versions.
+
+            ## Context
+            - Project: SORA
+            - Jira Base URL: https://jira.rakuten-it.com/jira
+            - Custom Fields:
+              - Story Points: customfield_10002
+              - Epic Link: customfield_12810
+
+            ## Step 1: Get Project Versions and Find Upcoming Releases
+
+            Use mcp__mcp-atlassian__jira_get_project_versions to get fixVersions for project SORA.
+
+            ### Version Filtering (STRICT)
+            Find upcoming releases with these EXACT conditions:
+            1. released = false (not yet released)
+            2. releaseDate is set (not null)
+            3. releaseDate >= today (not in the past)
+            4. releaseDate < today + 14 days (STRICTLY less than 14 days from today)
+               - Example: If today is 2026-01-14, include versions with releaseDate up to 2026-01-27
+               - Do NOT include versions with releaseDate = 2026-01-28 or later
+
+            Sort by releaseDate (earliest first).
+
+            ### Version Data Extraction (CRITICAL)
+            For EACH version that passes the filter, create a version record:
+            ```
+            Version: {version_name}
+            Release Date: {releaseDate from Jira, e.g., 2026-01-15}
+            ```
+
+            Calculate remaining business days for each version:
+            - Count weekdays from today (exclusive) to releaseDate (exclusive)
+            - Exclude Saturday and Sunday
+            - Use Bash to calculate: save dates and use date command
+
+            IMPORTANT: Each version has its OWN release date. Do NOT mix up release dates between versions.
+            - Version 5.0.0 might have releaseDate = 2026-01-15
+            - Version 5.1.0 might have releaseDate = 2026-01-29
+            - These are DIFFERENT dates. Track them separately.
+
+            IMPORTANT: Generate a separate report for EACH version found. If there are 2 versions (e.g., 5.0.0 and 5.1.0), generate 2 sets of report files with their respective release dates.
+
+            ## Step 2: For EACH fixVersion (repeat for all versions)
+
+            ### Data Collection
+            Use mcp__mcp-atlassian__jira_search with JQL:
+              fixVersion = "{VERSION}" AND project = SORA
+
+            Fields: summary, status, issuetype, priority, customfield_10002, customfield_12810, assignee
+            Limit: 30 (use small limit to avoid response truncation)
+
+            IMPORTANT: You MUST handle pagination to collect ALL issues:
+            1. First request: start_at=0, limit=30
+            2. Check the "total" field in response to know total issue count
+            3. If total > 30, make additional requests:
+               - start_at=30, limit=30
+               - start_at=60, limit=30
+               - Continue until start_at >= total
+            4. Merge all issues from all responses
+
+            DO NOT skip pagination. You must collect ALL issues before proceeding.
+
+            ### Epic Analysis (REQUIRED)
+            1. First, identify ALL Epics in the fixVersion:
+               - Filter tickets where issuetype = "Epic"
+               - List each Epic with its key and summary
+
+            2. For EACH Epic found, query child tickets using JQL:
+               "Epic Link" = {EPIC_KEY}
+
+            3. Calculate per Epic:
+               - Epic name and key
+               - Total child tickets count
+               - Status breakdown: Closed / In Progress (Code Review, In Test, In Development) / To Do (Open, Ready for Development)
+               - Total Story Points and Remaining Story Points
+               - Epic completion percentage: (Closed tickets / Total tickets) × 100%
+               - Epic assessment: ✅ On Track / ⚠️ At Risk / 🔴 Behind
+
+            4. Also collect tickets WITHOUT Epic Link (orphan tickets)
+
+            ### Assessment Criteria (based on Release Date)
+            | Condition | Assessment |
+            |-----------|------------|
+            | All remaining in Code Review or later | ✅ On Track |
+            | Remaining SP <= remaining business days × 2, all In Development+ | ⚠️ At Risk |
+            | Remaining SP > remaining business days × 2, or many in Ready for Dev | 🔴 Will Not Make It |
+
+            ## Bash Calculation (IMPORTANT)
+
+            All arithmetic calculations MUST be done using Bash commands (awk, bc, or expr).
+            DO NOT calculate sums manually. Use the Bash tool for accurate calculations.
+
+            Save issue data to a temporary file and use awk to calculate:
+            ```bash
+            # Calculate totals using awk
+            awk -F',' '{sum+=$1} END {print sum}' /tmp/data.txt
+            ```
+
+            ## Bash Best Practices (CRITICAL - Follow to avoid syntax errors)
+
+            When writing Bash commands, follow these rules strictly:
+
+            1. **Use simple, single-line awk commands**: Keep awk scripts on ONE line.
+               - GOOD: `awk -F',' '{sum+=$1} END {print sum}' file.txt`
+               - BAD: Multi-line awk with complex logic
+
+            2. **Never mix echo pipes with awk file input**:
+               - GOOD: `awk -F',' '{print $1}' file.txt`
+               - GOOD: `echo "10 - 5" | bc`
+               - BAD: `echo "value" | awk '{...}' file.txt` (mixing pipe and file)
+
+            3. **Use bc for simple arithmetic**:
+               - GOOD: `echo "10.5 - 3" | bc`
+               - GOOD: `echo "$var1 - $var2" | bc`
+
+            4. **Avoid heredocs in Bash tool**: Use single-line commands only.
+
+            ## Step 3: Generate Report Files for EACH Version
+
+            For EACH version found in Step 1, create TWO files:
+            (Example: If you found 5.0.0 and 5.1.0, create 4 files total)
+
+            ### File 1: Full Report (GitHub用)
+            Save to: release/YYYY-MM-DD_{VERSION}_report.md
+
+            IMPORTANT: Do NOT truncate or abbreviate ticket summaries with "...". Always show the FULL summary text.
+
+            Standard markdown format with:
+            - Header (MUST include all of these):
+              - Report date (today's date)
+              - fixVersion (e.g., 5.0.0)
+              - Release Date (from Jira, e.g., 2026-01-15) - THIS IS VERSION-SPECIFIC
+              - Remaining business days until release
+              Example:
+              ```
+              # 📊 Release Report: 5.0.0
+              📅 Report Date: 2026-01-14
+              🎯 Release Date: 2026-01-15
+              ⏰ Remaining: 1 business day
+              ```
+
+            - **Epic Summary Table (REQUIRED)**: Show ALL Epics with columns:
+              | Epic Key | Epic Name | Progress | Closed | In Progress | To Do | Remaining SP | Status |
+              Include completion percentage in Progress column (e.g., "75% (6/8)")
+
+            - **Epic Details Section (REQUIRED)**: For EACH Epic:
+              ## Epic: {EPIC_KEY} - {Epic Summary}
+              - Status: {Epic assessment emoji and text}
+              - Progress: X/Y tickets (Z%)
+              - Remaining SP: N
+
+              Child tickets table:
+              | Key | Summary | Status | SP | Assignee |
+
+            - Tickets without Epic section
+            - Overall summary table
+            - Recommended actions
+
+            ### File 2: Slack Summary (Slack投稿用)
+            Save to: release/YYYY-MM-DD_{VERSION}_slack.txt
+
+            IMPORTANT: Do NOT include GitHub links in this file. GitHub links will be automatically added by the workflow.
+
+            Use Slack mrkdwn format (NOT standard markdown):
+            - *bold* for bold (not **bold**)
+            - _italic_ for italic (not *italic*)
+            - ~strikethrough~ for strikethrough
+            - `code` for inline code
+            - ```code block``` for code blocks
+            - <URL|text> for links (e.g., <https://jira.rakuten-it.com/jira/browse/SORA-123|SORA-123>)
+            - • for bullet points (not -)
+            - No tables (Slack doesn't render markdown tables)
+
+            Slack summary format:
+            ```
+            *📊 Release Report: {VERSION}*
+            📅 Report: {TODAY} | 🎯 Release: {RELEASE_DATE} | ⏰ {N} business days remaining
+
+            *Status:* {✅ On Track / ⚠️ At Risk / 🔴 Will Not Make It}
+
+            ━━━━━━━━━━━━━━━━━━━━━━
+            *📈 Progress*
+            • Total: {X} tickets
+            • ✅ Closed: {X}
+            • 🔧 In Progress: {X}
+            • 📋 To Do: {X}
+            • Story Points remaining: {X} SP
+
+            ━━━━━━━━━━━━━━━━━━━━━━
+            *📦 Epic Status* (REQUIRED - list ALL Epics)
+            • {emoji} <https://jira.rakuten-it.com/jira/browse/SORA-XXX|SORA-XXX> - {Epic name} ({X}% done, {Y} SP remaining)
+            • {emoji} <https://jira.rakuten-it.com/jira/browse/SORA-YYY|SORA-YYY> - {Epic name} ({X}% done, {Y} SP remaining)
+
+            ━━━━━━━━━━━━━━━━━━━━━━
+            *🚨 Blockers* (top 5 tickets not in Closed status)
+            • <https://jira.rakuten-it.com/jira/browse/SORA-XXX|SORA-XXX> - {summary} ({status})
+            • <https://jira.rakuten-it.com/jira/browse/SORA-YYY|SORA-YYY> - {summary} ({status})
+
+            ━━━━━━━━━━━━━━━━━━━━━━
+            *🎯 Recommended Actions*
+            • {action 1}
+            • {action 2}
+            ```
+
+            ## Step 4: Output Summary
+            Print a brief summary to console.
+
+      - name: Commit reports
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git remote set-url origin https://x-access-token:${{ secrets.PAT_TOKEN }}@github.com/Rakuten-Drone-Services/ugv-pjm.git
+          git add release/
+          git diff --staged --quiet || git commit -m "📊 Daily release report $(date +%Y-%m-%d)"
+          git pull --rebase || true
+          git push
+
+      - name: Post to Slack
+        run: |
+          DATE=$(date +%Y-%m-%d)
+          WEBHOOK_URL="${{ vars.SLACK_WEBHOOK_URL_FOR_PJM }}"
+          FOUND=false
+
+          for SLACK_FILE in release/${DATE}_*_slack.txt; do
+            if [ -f "$SLACK_FILE" ]; then
+              FOUND=true
+              VERSION=$(echo "$SLACK_FILE" | sed -n 's/.*\/[0-9-]*_\(.*\)_slack\.txt/\1/p')
+
+              # Read Slack-formatted content
+              CONTENT=$(cat "$SLACK_FILE")
+
+              # Add GitHub link at the end
+              REPORT_FILE="release/${DATE}_${VERSION}_report.md"
+              GITHUB_LINK=$'\n\n'"📁 <https://github.com/Rakuten-Drone-Services/ugv-pjm/blob/main/${REPORT_FILE}|View full report on GitHub>"
+              CONTENT="${CONTENT}${GITHUB_LINK}"
+
+              # Post to Slack using simple text format (mrkdwn is auto-detected)
+              curl -X POST "${WEBHOOK_URL}" \
+                -H "Content-Type: application/json" \
+                -d "$(jq -n --arg text "$CONTENT" '{text: $text, mrkdwn: true}')"
+
+              echo "Posted Slack summary for ${VERSION}"
+            fi
+          done
+
+          if [ "$FOUND" = false ]; then
+            echo "No Slack summaries found for today (${DATE}). Skipping Slack notification."
+          fi
